@@ -2,6 +2,7 @@ package quic
 
 import (
 	"context"
+	gotls "crypto/tls"
 	"sync"
 	"time"
 
@@ -166,7 +167,10 @@ func (s *clientConnections) openConnection(destAddr net.Addr, config *Config, tl
 		ConnectionIDLength: 12,
 	}
 
-	conn, err := tr.Dial(context.Background(), destAddr, tlsConfig.GetTLSConfig(tls.WithDestination(dest)), quicConfig)
+	// QUIC has no security engine; the seam runs the ECH gate + one-shot retry.
+	conn, err := dialQUICWithECHRetry(tlsConfig, dest, func(cfg *gotls.Config) (*quic.Conn, error) {
+		return tr.Dial(context.Background(), destAddr, cfg, quicConfig)
+	})
 	if err != nil {
 		sysConn.Close()
 		return nil, err
