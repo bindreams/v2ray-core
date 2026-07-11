@@ -31,7 +31,11 @@ func GetClientTLSConfig(dest net.Destination, streamSettings *internet.MemoryStr
 	if config == nil {
 		return nil, newError(Hy2MustNeedTLS)
 	}
-	tlsConfig := config.GetTLSConfig(tls.WithDestination(dest))
+	// hyClient.TLSConfig has no ECH field, so hysteria2 cannot carry ECH.
+	tlsConfig, err := config.GetTLSConfigForUnsupportedClient("hysteria2", tls.WithDestination(dest))
+	if err != nil {
+		return nil, err
+	}
 
 	return &hyClient.TLSConfig{
 		RootCAs:               tlsConfig.RootCAs,

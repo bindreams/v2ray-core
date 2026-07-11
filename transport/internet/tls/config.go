@@ -206,6 +206,12 @@ func (a *alwaysFlushWriter) Write(p []byte) (n int, err error) {
 }
 
 // GetTLSConfig converts this Config into tls.Config.
+//
+// WARNING: this builds a bare config with no ECH fail-closed gate, so client dial
+// paths must NOT call it directly — ECH-capable paths use GetTLSConfigForClient and
+// ECH-incapable engines (uTLS, hysteria2) use GetTLSConfigForUnsupportedClient; both
+// fail closed so a required-but-unobtainable ECH config never leaks the real SNI in
+// cleartext. Only server listeners, which send no ClientHello, call this directly.
 func (c *Config) GetTLSConfig(opts ...Option) *tls.Config {
 	root, err := c.getCertPool()
 	if err != nil {
@@ -288,8 +294,10 @@ func (c *Config) GetTLSConfig(opts ...Option) *tls.Config {
 	}
 
 	if len(c.EchConfig) > 0 || len(c.Ech_DOHserver) > 0 {
-		err := ApplyECH(c, config) //nolint: staticcheck
-		if err != nil {            //nolint: staticcheck
+		// On failure ApplyECH leaves EncryptedClientHelloConfigList empty; the
+		// GetTLSConfigForClient gate then aborts an ech=always dial (require_ech)
+		// or proceeds in cleartext (auto).
+		if err := ApplyECH(c, config); err != nil {
 			newError("unable to set ECH").AtError().Base(err).WriteToLog()
 		}
 	}
@@ -302,6 +310,58 @@ func (c *Config) GetTLSConfig(opts ...Option) *tls.Config {
 	}
 
 	return config
+}
+
+// RequireEchSatisfied reports an error when ech=always (RequireEch) was set but
+// no ECH config was applied, so a client dial path can fail BEFORE the handshake
+// writes a cleartext-SNI ClientHello. cfg is the *crypto/tls.Config built by
+// GetTLSConfig; len==0 catches both a nil and an empty-but-non-nil ECH list.
+func (c *Config) RequireEchSatisfied(cfg *tls.Config) error {
+	if c != nil && c.RequireEch && len(cfg.EncryptedClientHelloConfigList) == 0 {
+		return newError("ECH required but no ECH config could be obtained; refusing to handshake (would leak cleartext SNI)")
+	}
+	return nil
+}
+
+// HandleEchUnsupported applies the ECH policy for a transport that cannot carry
+// an ECH config (its conversion drops EncryptedClientHelloConfigList): it refuses
+// when ech=always (RequireEch) so the dial fails closed instead of writing a
+// cleartext-SNI ClientHello, and warns when ech=auto requested ECH so the
+// cleartext-SNI fallback is observable.
+func (c *Config) HandleEchUnsupported(engine string) error {
+	if c == nil {
+		return nil
+	}
+	if c.RequireEch {
+		return newError(engine + " cannot satisfy ech=always (cannot carry an ECH config); refusing to handshake")
+	}
+	if len(c.EchConfig) > 0 || len(c.Ech_DOHserver) > 0 {
+		newError(engine + " cannot carry ECH; proceeding with cleartext SNI under ech=auto").AtWarning().WriteToLog()
+	}
+	return nil
+}
+
+// GetTLSConfigForClient builds a client *tls.Config and fails closed when
+// ech=always (RequireEch) is set but no ECH config could be obtained, so the
+// dial aborts before a cleartext-SNI ClientHello is written. ECH-capable client
+// dial paths call this; see GetTLSConfig's warning for the full contract.
+func (c *Config) GetTLSConfigForClient(opts ...Option) (*tls.Config, error) {
+	config := c.GetTLSConfig(opts...)
+	if err := c.RequireEchSatisfied(config); err != nil {
+		return nil, err
+	}
+	return config, nil
+}
+
+// GetTLSConfigForUnsupportedClient builds a client *tls.Config for an engine that
+// cannot carry an ECH config (uTLS, hysteria2): it runs HandleEchUnsupported(engine)
+// first — refusing ech=always, warning on ech=auto — so the incapable path is
+// fail-closed by construction like GetTLSConfigForClient.
+func (c *Config) GetTLSConfigForUnsupportedClient(engine string, opts ...Option) (*tls.Config, error) {
+	if err := c.HandleEchUnsupported(engine); err != nil {
+		return nil, err
+	}
+	return c.GetTLSConfig(opts...), nil
 }
 
 // Option for building TLS config.
@@ -341,5 +401,18 @@ func ConfigFromStreamSettings(settings *internet.MemoryStreamConfig) *Config {
 	// Fail close for unknown TLS settings type.
 	// For TLS Clients, Security Engine should be used, instead of this.
 	config := settings.SecuritySettings.(*Config)
+	return config
+}
+
+// TLSConfigFromStreamSettings returns the TLS Config when the security settings
+// are TLS, else nil — without the fail-closed panic of ConfigFromStreamSettings.
+// A client dial path uses this to pass the proto config to the ECH-retry helper
+// even when a non-TLS engine (e.g. uTLS) is selected; the helper uses it only for
+// the best-effort cache refresh, which a non-TLS engine never reaches.
+func TLSConfigFromStreamSettings(settings *internet.MemoryStreamConfig) *Config {
+	if settings == nil {
+		return nil
+	}
+	config, _ := settings.SecuritySettings.(*Config)
 	return config
 }

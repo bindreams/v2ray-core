@@ -35,11 +35,18 @@ func (e Engine) Client(conn net.Conn, opts ...security.Option) (security.Conn, e
 			}
 		case security.OptionWithDestination:
 			options = append(options, tls.WithDestination(s.Dest))
+		case security.OptionWithECHConfigOverride:
+			// uTLS drops EncryptedClientHelloConfigList and can never send ECH, so
+			// it can never produce an ECH rejection to retry. No-op.
 		default:
 			return nil, newError("unknown option")
 		}
 	}
-	tlsConfig := e.config.TlsConfig.GetTLSConfig(options...)
+	// uTLSConfigFromTLSConfig drops EncryptedClientHelloConfigList, so uTLS cannot carry ECH.
+	tlsConfig, err := e.config.TlsConfig.GetTLSConfigForUnsupportedClient("uTLS engine", options...)
+	if err != nil {
+		return nil, err
+	}
 	utlsConfig, err := uTLSConfigFromTLSConfig(tlsConfig)
 	if err != nil {
 		return nil, newError("unable to generate utls config from tls config").Base(err)
